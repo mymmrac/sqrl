@@ -1,19 +1,26 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
+	"text/template"
 	"time"
 
+	"github.com/Masterminds/sprig/v3"
 	"github.com/charmbracelet/log"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
+	"mvdan.cc/sh/v3/interp"
+	"mvdan.cc/sh/v3/syntax"
 
-	"github.com/mymmrac/sqrl/pkg/module/version"
+	"github.com/mymmrac/sqrl/pkg/version"
 )
 
 func main() {
@@ -39,21 +46,14 @@ func main() {
 	v.AutomaticEnv()
 	v.SetEnvPrefix("SQRL")
 	v.SetEnvKeyReplacer(strings.NewReplacer(".", "_", "-", "_"))
-	v.SetDefault("logger.level", "debug")
 
 	styles := log.DefaultStyles()
 	for level, style := range styles.Levels {
 		styles.Levels[level] = style.UnsetMaxWidth()
 	}
 	log.SetStyles(styles)
+	log.SetLevel(log.WarnLevel)
 	log.SetTimeFormat(time.TimeOnly)
-
-	lvl, err := log.ParseLevel(v.GetString("logger.level"))
-	if err != nil {
-		lvl = log.DebugLevel
-		log.Error("Failed to parse log level, defaulting to DEBUG level", "error", err)
-	}
-	log.SetLevel(lvl)
 
 	rootCmd := &cobra.Command{
 		Use: "sqrl",
@@ -68,7 +68,16 @@ func main() {
 				return cmd.Usage()
 			}
 
-			if err = run(runCtx, v); err != nil {
+			switch {
+			case v.GetBool("debug"):
+				log.SetLevel(log.DebugLevel)
+			case v.GetBool("verbose"):
+				log.SetLevel(log.InfoLevel)
+			default:
+				// No change
+			}
+
+			if err := run(runCtx, v, args); err != nil {
 				return fmt.Errorf("run: %w", err)
 			}
 
@@ -76,12 +85,69 @@ func main() {
 		},
 	}
 
-	if err = rootCmd.ExecuteContext(ctx); err != nil {
-		os.Exit(1) //nolint:gocritic //revive:disable:deep-exit
+	rootCmd.Flags().BoolP("debug", "g", false, "enable debug mode")
+	rootCmd.Flags().BoolP("verbose", "V", false, "enable verbose logging")
+	rootCmd.Flags().BoolP("dry-run", "d", false, "enable dry-run mode")
+
+	if err := v.BindPFlags(rootCmd.Flags()); err != nil {
+		log.Fatal("Bind flags", "error", err)
+	}
+
+	if err := rootCmd.ExecuteContext(ctx); err != nil {
+		os.Exit(1) //revive:disable:deep-exit
 	}
 }
 
-func run(ctx context.Context, v *viper.Viper) error {
-	log.Info("Running...")
+func run(ctx context.Context, v *viper.Viper, args []string) error {
+	if len(args) < 0 {
+		return errors.New("no files provided")
+	}
+	if len(args) > 1 {
+		return fmt.Errorf("too many arguments (expected one file path, but got %d args)", len(args))
+	}
+
+	start := time.Now()
+	filePath := args[0]
+	log.Infof("Running %s", filePath)
+
+	fileData, err := os.ReadFile(filePath)
+	if err != nil {
+		return fmt.Errorf("read file: %w", err)
+	}
+
+	tmpl, err := template.New("").Funcs(sprig.FuncMap()).Parse(string(fileData))
+	if err != nil {
+		return fmt.Errorf("parse template file: %w", err)
+	}
+
+	buf := bytes.NewBuffer(nil)
+	if err = tmpl.Execute(buf, nil); err != nil {
+		return fmt.Errorf("execute template: %w", err)
+	}
+
+	if v.GetBool("dry-run") {
+		_, _ = fmt.Println(buf.String())
+		return nil
+	}
+
+	parser := syntax.NewParser()
+	parsedFile, err := parser.Parse(buf, filepath.Base(filePath))
+	if err != nil {
+		return fmt.Errorf("parse shell file: %w", err)
+	}
+
+	runner, err := interp.New(
+		interp.Interactive(true),
+		interp.StdIO(os.Stdin, os.Stdout, os.Stderr),
+	)
+	if err != nil {
+		return fmt.Errorf("create interpreter: %w", err)
+	}
+
+	if err = runner.Run(ctx, parsedFile); err != nil {
+		return fmt.Errorf("run: %w", err)
+	}
+
+	log.Infof("Done in %s", time.Since(start))
 	return nil
 }
