@@ -118,7 +118,10 @@ func run(ctx context.Context, v *viper.Viper, args []string) error {
 		return fmt.Errorf("read file: %w", err)
 	}
 
-	tmpl, err := template.New("").Funcs(sprig.FuncMap()).Parse(string(fileData))
+	tmpl, err := template.New("").
+		Funcs(sprig.FuncMap()).
+		Funcs(funcMap(ctx)).
+		Parse(string(fileData))
 	if err != nil {
 		return fmt.Errorf("parse template file: %w", err)
 	}
@@ -144,7 +147,7 @@ func run(ctx context.Context, v *viper.Viper, args []string) error {
 		interp.StdIO(os.Stdin, os.Stdout, os.Stderr),
 	)
 	if err != nil {
-		return fmt.Errorf("create interpreter: %w", err)
+		return fmt.Errorf("create runner: %w", err)
 	}
 
 	if err = runner.Run(ctx, parsedFile); err != nil {
@@ -153,4 +156,31 @@ func run(ctx context.Context, v *viper.Viper, args []string) error {
 
 	log.Infof("Done in %s", time.Since(start))
 	return nil
+}
+
+func funcMap(ctx context.Context) template.FuncMap {
+	return map[string]any{
+		"sh": func(args ...string) (string, error) {
+			parser := syntax.NewParser()
+
+			buf := bytes.NewBuffer(nil)
+			runner, err := interp.New(
+				interp.StdIO(nil, buf, nil),
+			)
+			if err != nil {
+				return "", fmt.Errorf("create template runner: %w", err)
+			}
+
+			script, err := parser.Parse(strings.NewReader(strings.Join(args, " ")), "")
+			if err != nil {
+				return "", fmt.Errorf("parse: %w", err)
+			}
+
+			if err = runner.Run(ctx, script); err != nil {
+				return "", fmt.Errorf("run: %w", err)
+			}
+
+			return buf.String(), nil
+		},
+	}
 }
