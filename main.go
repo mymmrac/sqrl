@@ -78,7 +78,7 @@ func main() {
 			}
 
 			if err := run(runCtx, v, args); err != nil {
-				return fmt.Errorf("run: %w", err)
+				return err
 			}
 
 			return nil
@@ -94,6 +94,9 @@ func main() {
 	}
 
 	if err := rootCmd.ExecuteContext(ctx); err != nil {
+		if exitErr, ok := errors.AsType[interp.ExitStatus](err); ok {
+			os.Exit(int(exitErr)) //revive:disable:deep-exit
+		}
 		os.Exit(1) //revive:disable:deep-exit
 	}
 }
